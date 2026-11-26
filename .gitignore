@@ -1,0 +1,6 @@
+*.bak
+*.log
+*.pkg.tar.*
+/patches/src/
+/patches/pkg/
+/patches/target/

@@ -1,0 +1,14 @@
+--- a/src/modules/focused.rs
++++ b/src/modules/focused.rs
+@@ -142,7 +142,10 @@
+             container.append(&icon);
+         }
+ 
+-        let label = Label::builder().justify(self.layout.justify.into()).build();
++        let label = Label::builder()
++            .justify(self.layout.justify.into())
++            .visible(self.show_title)
++            .build();
+ 
+         label.add_css_class("label");
+ 

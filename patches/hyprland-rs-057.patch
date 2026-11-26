@@ -1,0 +1,241 @@
+--- a/src/shared.rs
++++ b/src/shared.rs
+@@ -105,6 +105,47 @@
+ /// This type provides the id used to identify workspaces
+ /// > its a type because it might change at some point
+ pub type WorkspaceId = i32;
++
++// Hyprland 0.57 uses opaque addresses for named/special workspaces. Keep
++// process-local handles for the old numeric API, shared by JSON and events.
++// These handles must never be sent to a compositor dispatcher as numeric IDs.
++#[derive(Default)]
++struct WorkspaceAddresses {
++    by_address: std::collections::HashMap<String, WorkspaceId>,
++    by_id: std::collections::HashMap<WorkspaceId, String>,
++}
++
++fn workspace_addresses() -> &'static std::sync::Mutex<WorkspaceAddresses> {
++    static ADDRESSES: std::sync::OnceLock<std::sync::Mutex<WorkspaceAddresses>> =
++        std::sync::OnceLock::new();
++    ADDRESSES.get_or_init(Default::default)
++}
++
++pub(crate) fn workspace_id(address: &str) -> std::result::Result<WorkspaceId, String> {
++    if address.is_empty() {
++        return Ok(0); // no active special workspace
++    }
++    if let Ok(id) = address.parse::<WorkspaceId>() {
++        return Ok(id);
++    }
++    let mut addresses = workspace_addresses().lock().map_err(|e| e.to_string())?;
++    if let Some(id) = addresses.by_address.get(address) {
++        return Ok(*id);
++    }
++    let offset = i32::try_from(addresses.by_address.len()).map_err(|e| e.to_string())?;
++    let id = i32::MIN
++        .checked_add(offset)
++        .ok_or("workspace handle overflow")?;
++    addresses.by_address.insert(address.to_owned(), id);
++    addresses.by_id.insert(id, address.to_owned());
++    Ok(id)
++}
++
++/// Returns the opaque Hyprland address for a process-local workspace handle.
++/// Such a handle is for matching state only, never for numeric dispatch.
++pub fn workspace_address(id: WorkspaceId) -> Option<String> {
++    workspace_addresses().lock().ok()?.by_id.get(&id).cloned()
++}
+ 
+ /// This type provides the id used to identify monitors
+ /// > its a type because it might change at some point
+--- a/src/data/regular.rs
++++ b/src/data/regular.rs
+@@ -37,11 +37,34 @@
+ 
+ /// This struct holds a basic identifier for a workspace often used in other structs
+ #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
++#[serde(try_from = "RawWorkspaceBasic")]
+ pub struct WorkspaceBasic {
+     /// The workspace Id
+     pub id: WorkspaceId,
+     /// The workspace's name
+     pub name: String,
++}
++
++#[derive(Deserialize)]
++struct RawWorkspaceBasic {
++    id: Option<WorkspaceId>,
++    address: Option<String>,
++    name: String,
++}
++
++impl TryFrom<RawWorkspaceBasic> for WorkspaceBasic {
++    type Error = String;
++    fn try_from(raw: RawWorkspaceBasic) -> Result<Self, Self::Error> {
++        let id = match raw.id {
++            Some(id) => id,
++            None => crate::shared::workspace_id(
++                raw.address
++                    .as_deref()
++                    .ok_or("missing workspace id/address")?,
++            )?,
++        };
++        Ok(Self { id, name: raw.name })
++    }
+ }
+ 
+ /// This enum provides the different monitor transforms
+@@ -146,6 +169,7 @@
+ 
+ /// This struct holds information for a workspace
+ #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
++#[serde(from = "RawWorkspace")]
+ pub struct Workspace {
+     /// The workspace Id
+     pub id: WorkspaceId,
+@@ -167,6 +191,37 @@
+     /// The last window's title
+     #[serde(rename = "lastwindowtitle")]
+     pub last_window_title: String,
++}
++
++#[derive(Deserialize)]
++struct RawWorkspace {
++    #[serde(flatten)]
++    basic: WorkspaceBasic,
++    monitor: String,
++    #[serde(rename = "monitorID")]
++    monitor_id: Option<MonitorId>,
++    windows: u16,
++    #[serde(rename = "hasfullscreen")]
++    fullscreen: bool,
++    #[serde(rename = "lastwindow")]
++    last_window: Address,
++    #[serde(rename = "lastwindowtitle")]
++    last_window_title: String,
++}
++
++impl From<RawWorkspace> for Workspace {
++    fn from(raw: RawWorkspace) -> Self {
++        Self {
++            id: raw.basic.id,
++            name: raw.basic.name,
++            monitor: raw.monitor,
++            monitor_id: raw.monitor_id,
++            windows: raw.windows,
++            fullscreen: raw.fullscreen,
++            last_window: raw.last_window,
++            last_window_title: raw.last_window_title,
++        }
++    }
+ }
+ 
+ impl HyprDataActive for Workspace {
+@@ -730,3 +785,36 @@
+     holding_type: WorkspaceRuleset,
+     doc: "This struct holds a vector of workspace rules per workspace"
+ );
++
++#[cfg(test)]
++mod address_compat_tests {
++    use super::*;
++    #[test]
++    fn numeric_named_and_empty_basic_workspaces() {
++        let numeric: WorkspaceBasic =
++            serde_json::from_str(r#"{"id":1,"address":"1","type":"normal","name":"1"}"#).unwrap();
++        let named: WorkspaceBasic =
++            serde_json::from_str(r#"{"address":"home","type":"normal","name":"~"}"#).unwrap();
++        let same: WorkspaceBasic =
++            serde_json::from_str(r#"{"address":"home","name":"renamed"}"#).unwrap();
++        let other: WorkspaceBasic =
++            serde_json::from_str(r#"{"address":"elsewhere","name":"~"}"#).unwrap();
++        let empty: WorkspaceBasic =
++            serde_json::from_str(r#"{"address":"","type":"","name":""}"#).unwrap();
++        assert_eq!(numeric.id, 1);
++        assert_eq!(named.id, same.id);
++        assert_ne!(named.id, other.id);
++        assert_eq!(
++            crate::shared::workspace_address(named.id).as_deref(),
++            Some("home")
++        );
++        assert_eq!(empty.id, 0);
++        assert!(serde_json::from_str::<WorkspaceBasic>(r#"{"name":"broken"}"#).is_err());
++    }
++    #[test]
++    fn named_workspace_without_id_deserializes() {
++        let w: Workspace = serde_json::from_str(r#"{"address":"home","type":"normal","name":"~","monitor":"DP-1","monitorID":0,"windows":0,"hasfullscreen":false,"lastwindow":"0x0","lastwindowtitle":""}"#).unwrap();
++        assert_eq!(w.id, crate::shared::workspace_id("home").unwrap());
++        assert_eq!(w.name, "~");
++    }
++}
+--- a/src/event_listener/shared.rs
++++ b/src/event_listener/shared.rs
+@@ -798,30 +798,35 @@
+         Ok(Either::Left((event_type, args))) => match event_type {
+             ParsedEventType::WorkspaceChangedV2 => {
+                 Ok(Event::WorkspaceChanged(WorkspaceEventData {
+-                    id: parse_int!(get![ref args;0], event: "WorkspaceChangedV2"),
++                    id: crate::shared::workspace_id(get![ref args;0])
++                        .map_err(crate::error::HyprError::Other)?,
+                     name: parse_string_as_work(get![args;1]),
+                 }))
+             }
+             ParsedEventType::WorkspaceDeletedV2 => {
+                 Ok(Event::WorkspaceDeleted(WorkspaceEventData {
+-                    id: parse_int!(get![ref args;0], event: "WorkspaceDeletedV2"),
++                    id: crate::shared::workspace_id(get![ref args;0])
++                        .map_err(crate::error::HyprError::Other)?,
+                     name: parse_string_as_work(get![args;1]),
+                 }))
+             }
+             ParsedEventType::WorkspaceAddedV2 => Ok(Event::WorkspaceAdded(WorkspaceEventData {
+-                id: parse_int!(get![ref args;0], event: "WorkspaceAddedV2"),
++                id: crate::shared::workspace_id(get![ref args;0])
++                    .map_err(crate::error::HyprError::Other)?,
+                 name: parse_string_as_work(get![args;1]),
+             })),
+             ParsedEventType::WorkspaceMovedV2 => {
+                 Ok(Event::WorkspaceMoved(WorkspaceMovedEventData {
+-                    id: parse_int!(get![ref args;0], event: "WorkspaceMovedV2"),
++                    id: crate::shared::workspace_id(get![ref args;0])
++                        .map_err(crate::error::HyprError::Other)?,
+                     name: parse_string_as_work(get![args;1]),
+                     monitor: get![args;2],
+                 }))
+             }
+             ParsedEventType::WorkspaceRename => {
+                 Ok(Event::WorkspaceRenamed(NonSpecialWorkspaceEventData {
+-                    id: parse_int!(get![args;0], event: "WorkspaceRenamed"),
++                    id: crate::shared::workspace_id(get![ref args;0])
++                        .map_err(crate::error::HyprError::Other)?,
+                     name: get![args;1],
+                 }))
+             }
+@@ -873,7 +878,8 @@
+             ParsedEventType::WindowClosed => Ok(Event::WindowClosed(Address::new(get![args;0]))),
+             ParsedEventType::WindowMovedV2 => Ok(Event::WindowMoved(WindowMoveEvent {
+                 window_address: Address::fmt_new(get![ref args;0]),
+-                workspace_id: parse_int!(get![ref args;1], event: "WindowMoved"),
++                workspace_id: crate::shared::workspace_id(get![ref args;1])
++                    .map_err(crate::error::HyprError::Other)?,
+                 workspace_name: parse_string_as_work(get![args;2]),
+             })),
+             ParsedEventType::ActiveSpecial => {
+@@ -951,3 +957,17 @@
+ 
+     Ok(events)
+ }
++
++#[cfg(test)]
++mod address_compat_tests {
++    use super::*;
++    #[test]
++    fn opaque_addresses_do_not_terminate_the_listener() {
++        let events = event_parser("createworkspacev2>>home,~\nworkspacev2>>home,~\ndestroyworkspacev2>>home,~\nworkspacev2>>1,1\n".into()).unwrap();
++        let id = crate::shared::workspace_id("home").unwrap();
++        assert!(matches!(&events[0], Event::WorkspaceAdded(w) if w.id == id));
++        assert!(matches!(&events[1], Event::WorkspaceChanged(w) if w.id == id));
++        assert!(matches!(&events[2], Event::WorkspaceDeleted(w) if w.id == id));
++        assert!(matches!(&events[3], Event::WorkspaceChanged(w) if w.id == 1));
++    }
++}

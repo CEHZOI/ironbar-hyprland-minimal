@@ -1,0 +1,205 @@
+--- a/src/clients/compositor/hyprland.rs
++++ b/src/clients/compositor/hyprland.rs
+@@ -11,7 +11,7 @@
+ use hyprland::dispatch::{Dispatch, DispatchType, WorkspaceIdentifierWithSpecial};
+ use hyprland::event_listener::EventListener;
+ use hyprland::prelude::*;
+-use hyprland::shared::{HyprDataVec, WorkspaceType};
++use hyprland::shared::HyprDataVec;
+ #[cfg(feature = "workspaces+hyprland")]
+ use serde::Deserialize;
+ #[cfg(feature = "workspaces+hyprland")]
+@@ -126,10 +126,9 @@
+                 let _lock = lock!(lock);
+                 debug!("Added workspace: {event:?}");
+ 
+-                let workspace_name = get_workspace_name(event.name);
+                 let prev_workspace = lock!(active);
+ 
+-                let workspace = Self::get_workspace(&workspace_name, prev_workspace.as_ref());
++                let workspace = Self::get_workspace(event.id, prev_workspace.as_ref());
+ 
+                 match workspace {
+                     Ok(Some(workspace)) => {
+@@ -156,8 +155,7 @@
+                     prev_workspace.as_ref().map(|w| &w.id)
+                 );
+ 
+-                let workspace_name = get_workspace_name(event.name);
+-                let workspace = Self::get_workspace(&workspace_name, prev_workspace.as_ref());
++                let workspace = Self::get_workspace(event.id, prev_workspace.as_ref());
+ 
+                 match workspace {
+                     Ok(Some(workspace)) if !workspace.visibility.is_focused() => {
+@@ -179,50 +177,34 @@
+ 
+             event_listener.add_active_monitor_changed_handler(move |event_data| {
+                 let _lock = lock!(lock);
+-                let Some(workspace_type) = event_data.workspace_name else {
+-                    warn!("Received active monitor change with no workspace name");
+-                    return;
+-                };
+-
++                debug!("Received active monitor change: {event_data:?}");
+                 let mut prev_workspace = lock!(active);
+-
++                match Self::get_active_workspace() {
++                    Ok(workspace)
++                        if prev_workspace.as_ref().map(|w| w.id) != Some(workspace.id) =>
++                    {
++                        Self::send_focus_change(&mut prev_workspace, workspace, &tx);
++                    }
++                    Err(e) => error!("Failed to get active workspace: {e:#}"),
++                    _ => {}
++                }
++            });
++        }
++
++        {
++            let tx = tx.clone();
++            let lock = lock.clone();
++
++            event_listener.add_workspace_moved_handler(move |event_data| {
++                let _lock = lock!(lock);
++
++                let mut prev_workspace = lock!(active);
+                 debug!(
+-                    "Received active monitor change: {:?} -> {workspace_type:?}",
++                    "Received workspace move: {:?} -> {event_data:?}",
+                     prev_workspace.as_ref().map(|w| &w.name)
+                 );
+ 
+-                let workspace_name = get_workspace_name(workspace_type);
+-                let workspace = Self::get_workspace(&workspace_name, prev_workspace.as_ref());
+-
+-                match workspace {
+-                    Ok(Some(workspace)) if !workspace.visibility.is_focused() => {
+-                        Self::send_focus_change(&mut prev_workspace, workspace, &tx);
+-                    }
+-                    Ok(None) => {
+-                        error!("Unable to locate workspace");
+-                    }
+-                    Err(e) => error!("Failed to get workspace: {e:#}"),
+-                    _ => {}
+-                }
+-            });
+-        }
+-
+-        {
+-            let tx = tx.clone();
+-            let lock = lock.clone();
+-
+-            event_listener.add_workspace_moved_handler(move |event_data| {
+-                let _lock = lock!(lock);
+-                let workspace_type = event_data.name;
+-
+-                let mut prev_workspace = lock!(active);
+-                debug!(
+-                    "Received workspace move: {:?} -> {workspace_type:?}",
+-                    prev_workspace.as_ref().map(|w| &w.name)
+-                );
+-
+-                let workspace_name = get_workspace_name(workspace_type);
+-                let workspace = Self::get_workspace(&workspace_name, prev_workspace.as_ref());
++                let workspace = Self::get_workspace(event_data.id, prev_workspace.as_ref());
+ 
+                 match workspace {
+                     Ok(Some(workspace)) => {
+@@ -389,12 +371,12 @@
+         prev_workspace.replace(workspace);
+     }
+ 
+-    /// Gets a workspace by name from the server, given the active workspace if known.
++    /// Gets a workspace by its client handle, given the active workspace if known.
+     #[cfg(feature = "workspaces+hyprland")]
+-    fn get_workspace(name: &str, active: Option<&Workspace>) -> Result<Option<Workspace>> {
++    fn get_workspace(id: i32, active: Option<&Workspace>) -> Result<Option<Workspace>> {
+         let workspace = Workspaces::get()?.into_iter().find_map(|w| {
+-            if w.name == name {
+-                let vis = Visibility::from((&w, active.map(|w| w.name.as_ref()), &|w| {
++            if w.id == id {
++                let vis = Visibility::from((&w, active.map(|w| w.id as i32), &|w| {
+                     create_is_visible()(w)
+                 }));
+ 
+@@ -417,11 +399,29 @@
+ #[cfg(feature = "workspaces+hyprland")]
+ impl super::WorkspaceClient for Client {
+     fn focus(&self, id: i64) {
++        let address = hyprland::shared::workspace_address(id as i32);
+         let res = if self.use_lua_dispatch {
+-            let arg = format!("{{workspace=\"{id}\"}}");
++            let target = match address.as_deref() {
++                Some(address) if address.starts_with("special:") => address.to_owned(),
++                Some(address) => format!("name:{address}"),
++                None => id.to_string(),
++            };
++            // Decimal Lua escapes avoid both command injection and JSON/Lua
++            // string escape differences. Exactly three digits prevent ambiguity.
++            let quoted = target
++                .bytes()
++                .map(|b| format!("\\{b:03}"))
++                .collect::<String>();
++            let arg = format!("{{workspace=\"{quoted}\"}}");
+             Dispatch::call(DispatchType::Custom("hl.dsp.focus", &arg))
+         } else {
+-            let identifier = WorkspaceIdentifierWithSpecial::Id(id as i32);
++            let identifier = match address.as_deref() {
++                Some(address) if address.starts_with("special:") => {
++                    WorkspaceIdentifierWithSpecial::Special(Some(&address[8..]))
++                }
++                Some(address) => WorkspaceIdentifierWithSpecial::Name(address),
++                None => WorkspaceIdentifierWithSpecial::Id(id as i32),
++            };
+             Dispatch::call(DispatchType::Workspace(identifier))
+         };
+ 
+@@ -433,7 +433,7 @@
+     fn subscribe(&self) -> Receiver<WorkspaceUpdate> {
+         let rx = self.workspace.tx.subscribe();
+ 
+-        let active_id = HWorkspace::get_active().ok().map(|active| active.name);
++        let active_id = HWorkspace::get_active().ok().map(|active| active.id);
+         let is_visible = create_is_visible();
+ 
+         match Workspaces::get() {
+@@ -441,7 +441,7 @@
+                 let workspaces = workspaces
+                     .into_iter()
+                     .map(|w| {
+-                        let vis = Visibility::from((&w, active_id.as_deref(), &is_visible));
++                        let vis = Visibility::from((&w, active_id, &is_visible));
+                         Workspace::from((vis, w))
+                     })
+                     .collect();
+@@ -548,13 +548,6 @@
+     Ok(serde_json::from_str::<HyprlandStatus>(&response)?.config_provider)
+ }
+ 
+-fn get_workspace_name(name: WorkspaceType) -> String {
+-    match name {
+-        WorkspaceType::Regular(name) => name,
+-        WorkspaceType::Special(name) => name.unwrap_or_default(),
+-    }
+-}
+-
+ /// Creates a function which determines if a workspace is visible.
+ ///
+ /// This function makes a Hyprland call that allocates so it should be cached when possible,
+@@ -577,13 +570,13 @@
+     }
+ }
+ 
+-impl<'a, 'f, F> From<(&'a HWorkspace, Option<&str>, F)> for Visibility
++impl<'a, 'f, F> From<(&'a HWorkspace, Option<i32>, F)> for Visibility
+ where
+     F: FnOnce(&'f HWorkspace) -> bool,
+     'a: 'f,
+ {
+-    fn from((workspace, active_name, is_visible): (&'a HWorkspace, Option<&str>, F)) -> Self {
+-        if Some(workspace.name.as_str()) == active_name {
++    fn from((workspace, active_id, is_visible): (&'a HWorkspace, Option<i32>, F)) -> Self {
++        if Some(workspace.id) == active_id {
+             Self::focused()
+         } else if is_visible(workspace) {
+             Self::visible()

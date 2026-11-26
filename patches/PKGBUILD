@@ -1,0 +1,80 @@
+# Pinned local compatibility rebuild; no unrelated upstream update.
+pkgname=ironbar-git
+pkgver=0.19.1.r16.gecc4163
+pkgrel=2
+pkgdesc='Customisable GTK4 bar; local Hyprland 0.57 compatibility patch'
+arch=('x86_64')
+url='https://ironb.ar'
+license=('MIT')
+depends=('gtk4' 'gtk4-layer-shell' 'lua51-lgi' 'libinput' 'libpulse' 'luajit')
+makedepends=('rust' 'cargo' 'git' 'python')
+optdepends=('ttf-font-nerd: for displaying text-based icons')
+provides=('ironbar')
+conflicts=('ironbar')
+options=('!lto')
+source=(
+  'ironbar::git+https://github.com/JakeStanger/ironbar#commit=ecc4163b2aea234c0bc87a16965887aa4c58806d'
+  'hyprland-0.4.0-beta.3.crate::https://static.crates.io/crates/hyprland/hyprland-0.4.0-beta.3.crate'
+  'hyprland-rs-057.patch'
+  'ironbar-hyprland-057.patch'
+  'ironbar-focused-icon.patch'
+)
+sha256sums=('SKIP'
+  '62fc24052f578592af91e5c60da1893ba6aea266b6ab86ffb72a644cf213fea9'
+  '789e88dc9bda2f6e4cb43d6557b02cbca74454c1cbca55493d892044c199b6e4'
+  '3de1a4c9e1efbe0d6ac1806f2276d5855f227fbd17e6d57691475c2785c018ec'
+  '60e10dac3908ac35051a0c561ab68d596eb0b109e34af608f0b6754721360af4'
+)
+
+prepare() {
+  # Registry sources use CRLF; normalize only the files touched by the patch.
+  python3 - "$srcdir" <<'PYTHON'
+from pathlib import Path
+import sys
+root = Path(sys.argv[1])
+for name in ('shared.rs', 'data/regular.rs', 'event_listener/shared.rs'):
+    p = root / 'hyprland-0.4.0-beta.3/src' / name
+    p.write_text(p.read_text())
+# Replace precisely this registry package with a local path patch, preserving
+# all locked dependency versions. Cargo will reject other changes via --locked.
+p = root / 'ironbar/Cargo.lock'
+s = p.read_text()
+old = ('name = "hyprland"\nversion = "0.4.0-beta.3"\n'
+       'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+       'checksum = "62fc24052f578592af91e5c60da1893ba6aea266b6ab86ffb72a644cf213fea9"\n')
+assert s.count(old) == 1
+p.write_text(s.replace(old, 'name = "hyprland"\nversion = "0.4.0-beta.3"\n'))
+PYTHON
+  patch -d "$srcdir/hyprland-0.4.0-beta.3" -p1 < "$srcdir/hyprland-rs-057.patch"
+  patch -d "$srcdir/ironbar" -p1 < "$srcdir/ironbar-hyprland-057.patch"
+  patch -d "$srcdir/ironbar" -p1 < "$srcdir/ironbar-focused-icon.patch"
+}
+
+build() {
+  cd "$srcdir/ironbar"
+  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$srcdir/target}"
+  export VERGEN_GIT_SHA=ecc4163b2aea234c0bc87a16965887aa4c58806d
+  export VERGEN_GIT_DESCRIBE=v0.19.1-16-gecc4163-hypr057-local
+  cargo build --release --locked --offline -j 2 \
+    --config "patch.crates-io.hyprland.path=\"$srcdir/hyprland-0.4.0-beta.3\""
+}
+
+check() {
+  cd "$srcdir/ironbar"
+  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$srcdir/target}"
+  cargo test --release --locked --offline -j 2 -p hyprland --lib address_compat_tests \
+    --config "patch.crates-io.hyprland.path=\"$srcdir/hyprland-0.4.0-beta.3\""
+}
+
+package() {
+  cd "$srcdir/ironbar"
+  local binary="${CARGO_TARGET_DIR:-$srcdir/target}/release/ironbar"
+  install -Dm755 "$binary" "$pkgdir/usr/bin/ironbar"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 ironbar.service "$pkgdir/usr/lib/systemd/user/ironbar.service"
+  mkdir -p "$pkgdir/usr/share/bash-completion/completions" \
+    "$pkgdir/usr/share/zsh/site-functions" "$pkgdir/usr/share/fish/vendor_completions.d"
+  "$binary" --print-completions bash > "$pkgdir/usr/share/bash-completion/completions/ironbar"
+  "$binary" --print-completions zsh > "$pkgdir/usr/share/zsh/site-functions/_ironbar"
+  "$binary" --print-completions fish > "$pkgdir/usr/share/fish/vendor_completions.d/ironbar.fish"
+}

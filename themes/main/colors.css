@@ -1,0 +1,11 @@
+/* =========================================================
+ * Ironbar — Main Theme
+ * Zinc base
+ * ========================================================= */
+
+@define-color bg       #18181b;
+@define-color fg       #d4d4d8;
+@define-color muted    #71717a;
+@define-color surface  #27272a;
+@define-color border   #444444;
+@define-color accent   #ffffff;
